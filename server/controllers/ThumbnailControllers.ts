@@ -1,14 +1,10 @@
 import { Request, Response } from "express";
 import Thumbnail from "../models/Thumbnail.js";
-import {
-  GenerateContentConfig,
-  HarmBlockThreshold,
-  HarmCategory,
-} from "@google/genai";
-import ai from "../../configs/ai.js";
-import path from "path";
-import fs from "fs";
 import { v2 as cloudinary } from "cloudinary";
+import {
+  generateNvidiaImage,
+  NvidiaApiError,
+} from "../../configs/nvidiaImage.js";
 
 const stylePrompts = {
   "Bold & Graphic":
@@ -53,104 +49,101 @@ export const generateThumbnail = async (req: Request, res: Response) => {
       text_overlay,
     } = req.body;
 
+    if (typeof title !== "string" || !title.trim()) {
+      return res.status(400).json({ message: "Title is required" });
+    }
+
+    const stylePrompt =
+      typeof style === "string"
+        ? stylePrompts[style as keyof typeof stylePrompts]
+        : undefined;
+    if (!stylePrompt) {
+      return res.status(400).json({ message: "Select a valid thumbnail style" });
+    }
+
+    const aspectRatios = ["16:9", "1:1", "9:16"] as const;
+    const selectedAspectRatio = aspect_ratio || "1:1";
+    if (!aspectRatios.includes(selectedAspectRatio)) {
+      return res.status(400).json({ message: "Select a valid aspect ratio" });
+    }
+    if (selectedAspectRatio !== "1:1") {
+      return res.status(400).json({
+        message: "NVIDIA Qwen-Image currently generates square 1:1 images.",
+      });
+    }
+
+    const colorSchemePrompt =
+      typeof color_scheme === "string"
+        ? colorSchemeDescriptions[
+            color_scheme as keyof typeof colorSchemeDescriptions
+          ]
+        : undefined;
+    if (color_scheme && !colorSchemePrompt) {
+      return res.status(400).json({ message: "Select a valid color scheme" });
+    }
+
+    const width = 1024;
+    const height = 1024;
+
+    const prompt = [
+      `Create a professional, click-worthy YouTube thumbnail for the video titled "${title.trim()}".`,
+      stylePrompt,
+      colorSchemePrompt ? `Use a ${colorSchemePrompt} color scheme.` : "",
+      typeof user_prompt === "string" && user_prompt.trim()
+        ? `Follow these additional user instructions: ${user_prompt.trim()}`
+        : "",
+      `Use an exact ${selectedAspectRatio} aspect ratio with a clear focal point and strong contrast.`,
+      text_overlay
+        ? `Include the exact title "${title.trim()}" as readable thumbnail text.`
+        : "Do not include any text in the image.",
+    ]
+      .filter(Boolean)
+      .join(" ");
+
     const thumbnail = await Thumbnail.create({
       userId,
-      title,
-      prompt_used: user_prompt,
+      title: title.trim(),
+      prompt_used: prompt,
       user_prompt,
       style,
-      aspect_ratio,
+      aspect_ratio: selectedAspectRatio,
       color_scheme,
       text_overlay,
       isGenerating: true,
     });
 
-    const model = "gemini-3-pro-image-preview";
-    const generationConfig: GenerateContentConfig = {
-      maxOutputTokens: 32768,
-      temperature: 1,
-      topP: 0.95,
-      responseModalities: ["IMAGE"],
-      imageConfig: {
-        aspectRatio: aspect_ratio || "16:9",
-        imageSize: "1K",
-      },
-      safetySettings: [
-        {
-          category: HarmCategory.HARM_CATEGORY_HATE_SPEECH,
-          threshold: HarmBlockThreshold.OFF,
-        },
-        {
-          category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
-          threshold: HarmBlockThreshold.OFF,
-        },
-        {
-          category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
-          threshold: HarmBlockThreshold.OFF,
-        },
-        {
-          category: HarmCategory.HARM_CATEGORY_HARASSMENT,
-          threshold: HarmBlockThreshold.OFF,
-        },
-      ],
-    };
-
-    let prompt = `Create a ${stylePrompts[style as keyof typeof stylePrompts]} for: "${title}" `;
-    if (color_scheme) {
-      prompt += `use a ${colorSchemeDescriptions[color_scheme as keyof typeof colorSchemeDescriptions]} color scheme. `;
-    }
-    if (user_prompt) {
-      prompt += `Additional details: "${user_prompt}". `;
-    }
-    prompt += `The thumbnail should be ${aspect_ratio}, visually stunning, and designed to maximize click-through rates. make it bold, professional, and impossible to ignore.`;
-
-    //* Generate the image using the ai model
-    const response: any = await ai.models.generateContent({
-      model,
-      contents: [prompt],
-      config: generationConfig,
-    });
-
-    //*  Check if the response is valid
-    if (!response?.candidates?.[0]?.content?.parts) {
-      throw new Error("Unexpected response");
+    try {
+      const imageDataUri = await generateNvidiaImage(prompt, width, height);
+      const uploadResult = await cloudinary.uploader.upload(imageDataUri, {
+        resource_type: "image",
+      });
+      thumbnail.image_url = uploadResult.secure_url;
+      thumbnail.isGenerating = false;
+      await thumbnail.save();
+    } catch (error) {
+      await Thumbnail.findByIdAndDelete(thumbnail._id);
+      throw error;
     }
 
-    const parts = response.candidates[0].content.parts;
-    let finalBuffer: Buffer | null = null;
-    for (const part of parts) {
-      if (part.inlineData) {
-        finalBuffer = Buffer.from(part.inlineData.data, "base64");
-      }
-    }
-    const filename = `final-output-${Date.now()}.png`;
-    const filePath = path.join("images", filename);
-
-    //*  Create the image directory if it doesn't exist
-    fs.mkdirSync("images", { recursive: true });
-
-    //*  Write the final image to thr file
-    fs.writeFileSync(filePath, finalBuffer!);
-
-    //*  Upload the image to Cloudinary
-    const uploadResult = await cloudinary.uploader.upload(filePath, {
-      resource_type: "image",
-    });
-
-    thumbnail.image_url = uploadResult.url;
-    thumbnail.isGenerating = false;
-    await thumbnail.save();
-
-    res.json({
-      message: "Thumbnail generated successfully",
+    res.status(201).json({
+      message: "Thumbnail generated with NVIDIA Qwen-Image",
       thumbnail,
     });
-
-    //* remove image file in the disk
-    fs.unlinkSync(filePath);
-  } catch (error: any) {
-    console.log(error);
-    res.status(500).json({ message: error.message });
+  } catch (error: unknown) {
+    console.error("Thumbnail generation failed:", error);
+    if (error instanceof NvidiaApiError) {
+      const status =
+        error.status === 429 ? 429 : error.status === 503 ? 503 : 502;
+      return res.status(status).json({ message: error.message });
+    }
+    if (error instanceof Error && error.name === "TimeoutError") {
+      return res.status(504).json({
+        message: "NVIDIA image generation timed out. Please try again.",
+      });
+    }
+    const message =
+      error instanceof Error ? error.message : "Image generation failed";
+    res.status(500).json({ message });
   }
 };
 
